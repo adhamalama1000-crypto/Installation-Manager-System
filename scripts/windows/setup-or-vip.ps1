@@ -144,11 +144,16 @@ if (Test-Path -LiteralPath $envPath) {
 
 if ($writeEnv) {
     if ($DatabaseMode -eq 'docker') {
-        if (-not $composeDb.Password) { throw 'docker-compose.yml has no POSTGRES_PASSWORD' }
-        # The bundled database's own credentials, read from docker-compose.yml (not stored here).
-        $enc = [uri]::EscapeDataString($composeDb.Password)
-        $dbUrl = 'postgresql://{0}:{1}@localhost:{2}/{3}?schema=public' -f $composeDb.User, $enc, $composeDb.Port, $composeDb.Database
-        $testUrl = 'postgresql://{0}:{1}@localhost:{2}/{3}_test?schema=public' -f $composeDb.User, $enc, $composeDb.Port, $composeDb.Database
+        # The application connects as its own restricted role with a new random password. The
+        # database administrator password is generated separately and kept in .orvip\secrets,
+        # never in .env. Generation failing stops setup: there is no default password.
+        $appPassword = $null
+        try { $appPassword = New-OrVipSecret } catch { $appPassword = $null }
+        if (-not $appPassword) { $t = Get-OrVipText 'error.databaseSecret'; Write-Host $t.en -ForegroundColor Red; Write-Host $t.ar -ForegroundColor Red; Stop-Setup $codes.Environment }
+        $dbUrl = New-OrVipDatabaseUrl (Get-OrVipRuntimeRole) $appPassword @{ Host = 'localhost'; Port = $composeDb.Port; Database = $composeDb.Database }
+        $appPassword = $null
+        # The automated tests need their own disposable database; none is configured on this computer.
+        $testUrl = ''
     } else {
         $dbUrl = $env:ORVIP_SETUP_DATABASE_URL
         if (-not $dbUrl -and -not $NonInteractive) {
@@ -171,10 +176,13 @@ if ($writeEnv) {
     }
     if (Test-Path -LiteralPath $envPath) {
         $backup = $envPath + '.backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-        Copy-Item -LiteralPath $envPath -Destination $backup
+        # The backup holds credentials too: only this Windows user may read it.
+        Copy-OrVipPrivateFile -Source $envPath -Destination $backup
         Write-Host ('Backed up the previous .env to ' + $backup)
     }
-    [System.IO.File]::WriteAllText($envPath, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding $false))
+    # .env holds the database password: only this Windows user may read it.
+    # Written to a private temporary file and swapped in: the old .env stays until the new one is complete.
+    Write-OrVipPrivateFile $envPath (($lines -join "`r`n") + "`r`n") -Validate { param($p, $expected) (Read-OrVipEnvFile $p)['DATABASE_URL'] -eq $expected } -ValidateArgument $dbUrl
     Write-Host ('Created .env. DATABASE_URL: ' + (ConvertFrom-OrVipDatabaseUrl $dbUrl).Masked) -ForegroundColor Green
 }
 

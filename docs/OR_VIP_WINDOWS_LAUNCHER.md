@@ -115,11 +115,71 @@ Every problem is shown in English and Arabic with what to do, and written to the
   `package-lock.json` / the Node.js major version changed; `npm audit fix --force` is never run.
   The production build runs only when the code changed.
 
+### Database access (bundled database)
+
+- **Only this computer can connect.** PostgreSQL is published on `127.0.0.1:5433` only
+  (`docker-compose.yml`), not on the network. Other computers, and the internet, cannot reach it
+  even when OR VIP itself is opened from the network (`listenOnNetwork`). Programs and users on
+  *this* computer can still reach the port, so its Windows accounts must be trusted; anyone who
+  controls Docker Desktop here controls the database.
+- **No password is shared between installations.** Setup generates random passwords (40 letters
+  and digits from Windows' cryptographic random generator; there is no default or fallback).
+  Nothing in the repository contains a database password.
+- **Two roles.**
+
+  | Role | Used by | Rights |
+  |---|---|---|
+  | `ims` (administrator, bootstrap superuser of the container) | the launcher only: database updates (`prisma migrate deploy`), backups, setting up the application role | everything; owns the tables |
+  | `ims_app` (application) | OR VIP itself, `count-admins`, `create-admin` | read and write rows; use sequences and functions; nothing else: not a superuser, cannot create roles or databases, owns no table, cannot change or drop tables, create temporary tables, disable triggers, truncate, read Prisma's migration history or files on the server |
+
+  The protections inside the database (append-only and guard triggers, CHECK constraints) are
+  meant to hold even if the application were compromised: `ims_app` cannot switch them off, and
+  cannot create temporary tables that stand in for the tables a guard checks (the guard functions
+  also always look in the real tables first, whoever runs them).
+- **Where the passwords are.** `ims_app`'s password is in `.env` (`DATABASE_URL`), which the
+  application needs. `ims`'s password is in `.orvip\secrets\database.json`, never in `.env`. Both
+  files, and every `.env` backup, are readable only by the Windows user who runs OR VIP. Passwords
+  go to other programs as environment variables of that one process, never on a command line;
+  PostgreSQL receives them as SCRAM-SHA-256 verifiers (salted hashes), never in plain text.
+- **Restarts** reuse the saved passwords; nothing is regenerated. Each start re-applies the
+  `ims_app` rights (also to tables added by updates).
+- **Updating an older installation** (whose `.env` still uses `ims` with the old fixed password)
+  happens automatically on the first start after the update, without losing data:
+  1. Docker re-creates the container once (new `127.0.0.1` address; the data volume is kept).
+  2. Pending database updates run as before.
+  3. `ims_app` is created with a new password and the launcher signs in with it to check it.
+  4. Only then is `DATABASE_URL` in `.env` switched to `ims_app` (the old `.env` is kept as
+     `.env.backup-<date>`, privately), and the old `ims` password is replaced by a new one.
+
+  If step 3 fails, nothing is switched: OR VIP keeps working with its previous settings, shows a
+  note, and tries again on the next start. If only the last step fails, the next start finishes it.
+- **Recovery.** If `.orvip\secrets\database.json` is missing or unreadable (an unreadable file is
+  kept as `database.json.unreadable-<date>`), the launcher generates a new administrator password
+  and sets it from inside the container, where it needs no password. `.env` and the secrets file
+  are never written over in place: the new content goes to a private temporary file next to it,
+  is checked, and then replaces the file in one rename, so an interrupted write leaves the
+  previous file in place. Leftover temporary files (only `<name>.orvip-<32 hex digits>.tmp`, and
+  only once they are more than 10 minutes old) are removed in two places: by each start, while it
+  holds the launcher lock (next to `.env` and in `.orvip\secrets`), and by each private write,
+  setup's included (which runs outside the lock), for the file being written; nothing is restored
+  from them. A missing `.env` is **never restored automatically**: every
+  `.env.backup-<date>` is a copy of the settings from *before* a change (the one taken by the
+  upgrade still uses the administrator role `ims`), so bringing one back could reactivate old or
+  administrator credentials. OR VIP stops instead, and its message names the folder and the
+  backups. The prerequisite check only reports this; it changes nothing. To recover, copy a
+  backup to `.env` yourself only if you know it is current, or run **OR VIP setup**: it writes a new `.env` and gives `ims_app` a new password on the next start.
+  A `before-migrate-*.dump` backup holds the data and the rights on it, not the roles themselves
+  (roles belong to the database server): after restoring it into a new container, the next start
+  re-creates `ims_app`, its rights and both passwords.
+- **External database** (`databaseMode: external`): nothing changes. OR VIP uses `DATABASE_URL`
+  for everything; give it a role that is not a superuser where your server allows.
+
 ## 5. Configuration
 
 `.env` is the application's own configuration (created by setup from `.env.example`). With the
-bundled database, setup takes the database user, password, name and port from
-`docker-compose.yml` (the default port is **5433**).
+bundled database, setup takes the database name and port from `docker-compose.yml` (the default
+port is **5433**) and connects as `ims_app` with a newly generated password (see "Database
+access" above). Change the port with `IMS_DB_PORT` and the same port in `DATABASE_URL`.
 
 `.orvip\config.json` (optional, created by setup) holds launcher settings:
 
@@ -155,7 +215,9 @@ scripts/windows/
   assets/or-vip.ico           icon made from the OR VIP emblem (16-256 px)
   lib/count-admins.mjs        setup helper (read-only)
   tests/                      Pester unit tests and end-to-end scenarios
+scripts/db-roles.ts           the bundled database's roles: ims_app and its rights, password changes
 .orvip/                       per computer, not in Git: logs, backups, server record, settings
+  secrets/database.json       the database administrator password (this Windows user only)
 src/app/api/health/route.ts   GET /api/health: {"app":"or-vip-erp","status":"ok","database":"ok"}
 ```
 

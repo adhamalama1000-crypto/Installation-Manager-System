@@ -5,10 +5,18 @@ import { permissionsFor } from "@/lib/permissions";
 import type { CurrentUser } from "@/server/auth/session";
 import { DEFAULT_SETTINGS } from "@/server/services/settings";
 import type { SettingsValues } from "@/lib/validation";
+import { assertConnectedToTestDatabase } from "./test-database-guard";
 
 export { prisma };
 
+let checkedConnection = false;
+
 export async function resetDb() {
+  // Second check, on the live connection, right before wiping it (tests/test-database-guard.ts).
+  if (!checkedConnection) {
+    await assertConnectedToTestDatabase(prisma);
+    checkedConnection = true;
+  }
   // audit_logs refuses TRUNCATE unless the transaction allows it explicitly (test database only).
   await prisma.$transaction(async (tx) => {
     await tx.$queryRawUnsafe(`SELECT set_config('ims.allow_audit_truncate', 'on', true)`);
