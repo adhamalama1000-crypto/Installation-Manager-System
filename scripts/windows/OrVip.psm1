@@ -1076,7 +1076,9 @@ function Invoke-OrVipBackup {
         [Parameter(Mandatory)][string]$Mode,
         [string]$DockerCli = '',
         [string]$Project = '',
-        [hashtable]$Db = @{},
+        # Not "$Db": with [Parameter()] this is an advanced function, and -Db is the alias of the
+        # common parameter -Debug, so PowerShell would refuse every call (Windows CI, PR #28).
+        [hashtable]$Database = @{},
         [ValidateSet('manual', 'scheduled', 'before-migrate')][string]$Reason = 'manual',
         [string]$MigrationUrl = '',
         [hashtable]$EnvValues = @{}
@@ -1102,7 +1104,7 @@ function Invoke-OrVipBackup {
         if (-not $pgDump -or -not $pgRestore) { Throw-OrVip 'error.backupToolMissing' 'Migrations' }
         $backupEnv.ORVIP_BACKUP_PG_DUMP = $pgDump
         $backupEnv.ORVIP_BACKUP_PG_RESTORE = $pgRestore
-        $backupEnv.ORVIP_BACKUP_DB_URL = $Db.Url
+        $backupEnv.ORVIP_BACKUP_DB_URL = $Database.Url
     }
     Initialize-OrVipBackupDir
     $tsx = Join-Path $script:Root 'node_modules\tsx\dist\cli.mjs'
@@ -1120,7 +1122,7 @@ function Invoke-OrVipBackup {
 <# The safety backup before database updates (kept name). Returns the generation id. #>
 function Backup-OrVipDatabase {
     param([string]$Mode, [string]$DockerCli, [string]$Project, [hashtable]$Db, [hashtable]$Node, [string]$MigrationUrl = '', [hashtable]$EnvValues = @{})
-    return Invoke-OrVipBackup -Node $Node -Mode $Mode -DockerCli $DockerCli -Project $Project -Db $Db -Reason 'before-migrate' -MigrationUrl $MigrationUrl -EnvValues $EnvValues
+    return Invoke-OrVipBackup -Node $Node -Mode $Mode -DockerCli $DockerCli -Project $Project -Database $Db -Reason 'before-migrate' -MigrationUrl $MigrationUrl -EnvValues $EnvValues
 }
 
 <#

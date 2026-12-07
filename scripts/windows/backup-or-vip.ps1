@@ -88,7 +88,7 @@ try {
         $migrationUrl = $req.Db.Url
     }
     $reason = if ($Scheduled) { 'scheduled' } else { 'manual' }
-    $id = Invoke-OrVipBackup -Node $req.Node -Mode $req.Mode -DockerCli $cli -Project $project -Db $req.Db -Reason $reason -MigrationUrl $migrationUrl -EnvValues $req.Env
+    $id = Invoke-OrVipBackup -Node $req.Node -Mode $req.Mode -DockerCli $cli -Project $project -Database $req.Db -Reason $reason -MigrationUrl $migrationUrl -EnvValues $req.Env
     $folder = Join-Path (Get-OrVipRoot) ('.orvip\backups\generations\' + $id)
     Show-Result ('Backup complete: ' + $folder) '' 'Information'
 } catch {

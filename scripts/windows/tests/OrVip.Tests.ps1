@@ -430,12 +430,31 @@ Describe 'Backups (P0)' {
         $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
         @($acl.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -ne $me }).Count | Should -Be 0
     }
+    It 'Invoke-OrVipBackup can be called: no parameter collides with a common parameter or its alias (-Db is -Debug)' {
+        $cmd = Get-Command -Module OrVip Invoke-OrVipBackup
+        { $cmd.Parameters } | Should -Not -Throw
+        $cmd.Parameters.Keys | Should -Contain 'Database'
+        $cmd.Parameters.Keys | Should -Not -Contain 'Db'
+        Mock -ModuleName OrVip Find-OrVipTool { 'C:\pg\bin\' + $Name }
+        Mock -ModuleName OrVip Invoke-OrVipCommand { @{ ExitCode = 0; Output = "BACKUP=ok id=20261130-023000-manual files=0 deleted=0`r`n" } }
+        Invoke-OrVipBackup -Node $script:node -Mode 'external' -Database @{ Url = 'postgresql://u:p@localhost/db' } | Should -Be '20261130-023000-manual'
+        # The pre-update path passes the database positionally through Backup-OrVipDatabase.
+        Backup-OrVipDatabase 'external' '' '' @{ Url = 'postgresql://u:p@localhost/db' } $script:node | Should -Be '20261130-023000-manual'
+        Should -Invoke -ModuleName OrVip Invoke-OrVipCommand -Times 2 -ParameterFilter { $Environment.ORVIP_BACKUP_DB_URL -eq 'postgresql://u:p@localhost/db' }
+    }
+    It 'every function of the module can be bound (no parameter collides with a common parameter alias)' {
+        $broken = @()
+        foreach ($c in Get-Command -Module OrVip) {
+            try { $null = $c.Parameters } catch { $broken += ('{0}: {1}' -f $c.Name, $_.Exception.Message) }
+        }
+        $broken | Should -BeNullOrEmpty
+    }
     It 'refuses to back up when the folder cannot be made private' {
         Mock -ModuleName OrVip Set-OrVipPrivateAccess { throw (New-Object System.UnauthorizedAccessException 'Attempted to perform an unauthorized operation.') }
         Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
         Mock -ModuleName OrVip Find-OrVipTool { 'C:\pg\bin\' + $Name }
         $f = $null
-        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Database @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
         $f.Key | Should -Be 'error.backupPermissions'
         Should -Invoke -ModuleName OrVip Invoke-OrVipCommand -Times 0
     }
@@ -443,7 +462,7 @@ Describe 'Backups (P0)' {
         Mock -ModuleName OrVip Find-OrVipTool { if ($Name -eq 'pg_dump.exe') { 'C:\pg\bin\pg_dump.exe' } else { $null } }
         Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
         $f = $null
-        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Database @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
         $f.Key | Should -Be 'error.backupToolMissing'
         Should -Invoke -ModuleName OrVip Invoke-OrVipCommand -Times 0
     }
@@ -467,12 +486,12 @@ Describe 'Backups (P0)' {
             $script:case = $case
             Mock -ModuleName OrVip Invoke-OrVipCommand { $script:case }
             $f = $null
-            try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+            try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Database @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
             $f.Key | Should -Be 'error.backupFailed'
         }
         Mock -ModuleName OrVip Invoke-OrVipCommand { @{ ExitCode = 3; Output = 'BACKUP=busy' } }
         $f = $null
-        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Database @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
         $f.Key | Should -Be 'error.backupBusy'
     }
     It 'blocks the database update when the backup fails; only the exact opt-in lets it run, with a warning' {
