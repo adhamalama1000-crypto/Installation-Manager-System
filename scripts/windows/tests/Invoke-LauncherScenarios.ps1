@@ -58,6 +58,18 @@ function Check([string]$Scenario, [bool]$Condition, [string]$What) {
     [void]$results.Add([pscustomobject]@{ Scenario = $Scenario; Result = $ok; Check = $What })
     Write-Host ('[{0}] {1}: {2}' -f $ok, $Scenario, $What) -ForegroundColor $(if ($Condition) { 'Green' } else { 'Red' })
 }
+<# Recorded and shown, but not counted as a failure: for behaviour the hosted runner may not allow. #>
+function Note([string]$Scenario, [bool]$Condition, [string]$What) {
+    $ok = if ($Condition) { 'INFO-PASS' } else { 'INFO-FAIL' }
+    [void]$results.Add([pscustomobject]@{ Scenario = $Scenario; Result = $ok; Check = $What })
+    Write-Host ('[{0}] {1}: {2}' -f $ok, $Scenario, $What) -ForegroundColor Yellow
+}
+$gens = Join-Path $root '.orvip\backups\generations'
+function Get-Generations([string]$Pattern) { @(Get-ChildItem -LiteralPath $gens -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $Pattern }) }
+function Get-OurBackupTask {
+    $script = Join-Path $win 'backup-or-vip.ps1'
+    @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'OR VIP daily backup *' -and @($_.Actions | Where-Object { $_.Arguments -like ('*"' + $script + '"*') }).Count -gt 0 })
+}
 function Get-Health {
     try {
         $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:3000/api/health' -TimeoutSec 5
@@ -117,6 +129,17 @@ if (Test-Path $desktop) {
 foreach ($n in @('OR VIP', 'Stop OR VIP', 'Restart OR VIP', 'OR VIP logs', 'OR VIP setup')) {
     Check 'Start menu' (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) ("OR VIP\$n.lnk"))) "$n shortcut"
 }
+# The empty database was migrated, so a verified backup must have been made first (real pg_dump.exe),
+# and setup must have registered the daily backup task in the real Windows Task Scheduler.
+$first = Get-Generations '-before-migrate$'
+Check 'First launch backup' ($first.Count -eq 1) "one backup made before the database update (found $($first.Count))"
+if ($first.Count -eq 1) {
+    $m = Get-Content -LiteralPath (Join-Path $first[0].FullName 'manifest.json') -Raw | ConvertFrom-Json
+    Check 'First launch backup' ($m.status -eq 'complete' -and [int]$m.sequence -eq 1 -and [int]$m.database.tocEntries -gt 0) "manifest complete, sequence $($m.sequence), $($m.database.tocEntries) dump entries"
+    Check 'First launch backup' ((Get-Item -LiteralPath (Join-Path $first[0].FullName 'database.dump')).Length -eq [long]$m.database.bytes) 'database.dump present with the recorded size'
+}
+$task = Get-OurBackupTask
+Check 'Daily backup task' ($task.Count -eq 1) "setup registered one task for this folder in Windows Task Scheduler (found $($task.Count))"
 $rows = Get-RowCounts
 Write-Host "row counts (users, customers, statuses): $rows"
 $pid1 = Get-ServerPid
@@ -244,12 +267,40 @@ $png = Join-Path $root '.orvip\logs\launcher-window.png'
 $r = Invoke-Launcher 'start-or-vip.ps1' @('-GuiPreview', $png)
 Check 'OR VIP window' ($r.Code -eq 0 -and (Test-Path $png) -and (Get-Item $png).Length -gt 10000) 'window renders (see launcher-window.png)'
 
+# 18. Backups: a manual backup, the status report, and the daily task started by Windows ------------
+$r = Invoke-Launcher 'backup-or-vip.ps1' @('-NoGui') 900
+Check 'Manual backup' ($r.Code -eq 0 -and $r.Output -match 'Backup complete: ') "exit 0, 'Backup complete' (got $($r.Code))"
+$manual = Get-Generations '-manual(-\d+)?$'
+Check 'Manual backup' ($manual.Count -eq 1) "one new generation (found $($manual.Count))"
+Check 'Manual backup' ((Get-Generations '-before-migrate$').Count -eq 1) 'the earlier backup is untouched'
+$r = Invoke-Launcher 'backup-or-vip.ps1' @('-Status')
+if ($manual.Count -eq 1) { Check 'Backup status' ($r.Code -eq 0 -and $r.Output -match ('Newest backup: ' + [regex]::Escape($manual[0].Name))) 'reports the manual backup as the newest' }
+Check 'Backup status' ($r.Output -match 'Scheduled task: OR VIP daily backup [0-9A-F]{12} \(') 'reports the registered daily task'
+Check 'Backup status' ($r.Output -match 'Last backup result: ok') 'last result ok'
+# Windows runs the task itself. Its "Interactive" logon may not be available on a hosted runner, so
+# this is recorded (INFO) rather than failing the run; the report says which way it went.
+$task = Get-OurBackupTask
+if ($task.Count -eq 1) {
+    try {
+        Start-ScheduledTask -TaskName $task[0].TaskName -TaskPath $task[0].TaskPath
+        $deadline = (Get-Date).AddMinutes(10)
+        while ((Get-Date) -lt $deadline -and (Get-Generations '-scheduled(-\d+)?$').Count -eq 0) { Start-Sleep -Seconds 10 }
+        Start-Sleep -Seconds 5
+        $info = Get-ScheduledTaskInfo -TaskName $task[0].TaskName -TaskPath $task[0].TaskPath
+        Note 'Scheduled backup run' ((Get-Generations '-scheduled(-\d+)?$').Count -eq 1) ("task started by Task Scheduler made a 'scheduled' generation; LastTaskResult=$($info.LastTaskResult), LastRunTime=$($info.LastRunTime)")
+    } catch {
+        Note 'Scheduled backup run' $false ('could not start the task: ' + $_.Exception.Message)
+    }
+    Get-ChildItem -LiteralPath (Join-Path $root '.orvip\logs') -Filter 'backup*.log' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "---- $($_.Name)"; Get-Content -LiteralPath $_.FullName -Tail 15 | Write-Host }
+}
+
 # 17. No secrets in any log ------------------------------------------------------------------------------
 $password = ([regex]::Match($dbUrl, '://[^:]+:([^@]+)@')).Groups[1].Value
 $leaks = Get-ChildItem (Join-Path $root '.orvip\logs') -File | Where-Object { (Get-Content $_.FullName -Raw) -match [regex]::Escape($password) -or (Get-Content $_.FullName -Raw) -match 'Launcher-Test-2026' }
 Check 'No secrets in logs' (@($leaks).Count -eq 0) ('no password in ' + (Get-ChildItem (Join-Path $root '.orvip\logs') -File).Count + ' log files')
 Check 'Data kept' ((Get-RowCounts) -eq $rows) "final rows unchanged ($rows)"
 
+foreach ($t in Get-OurBackupTask) { Unregister-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Confirm:$false -ErrorAction SilentlyContinue }
 $results | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
 Write-Host ('{0} checks, {1} failed' -f $results.Count, $failed)
 if ($failed -gt 0) { exit 1 }

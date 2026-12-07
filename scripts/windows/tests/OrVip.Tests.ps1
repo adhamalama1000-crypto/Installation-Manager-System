@@ -555,10 +555,10 @@ Describe 'Backups (P0)' {
         $name = InModuleScope OrVip { Get-OrVipBackupTaskName }
         $name | Should -Match '^OR VIP daily backup [0-9A-F]{12}$'
         $script:registered = @()
-        Mock -ModuleName OrVip New-ScheduledTaskAction { [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory } }
-        Mock -ModuleName OrVip New-ScheduledTaskTrigger { 'trigger' }
-        Mock -ModuleName OrVip New-ScheduledTaskSettingsSet { 'settings' }
-        Mock -ModuleName OrVip New-ScheduledTaskPrincipal { 'principal' }
+        # New-ScheduledTaskAction / -Trigger / -SettingsSet / -Principal are NOT mocked: they only build
+        # objects (nothing is registered), and their real CIM objects are what Register-ScheduledTask's
+        # typed parameters accept on Windows PowerShell 5.1. Mocks returning strings or PSCustomObjects
+        # failed parameter binding on the Windows runner. Only the calls that change Windows are mocked.
         Mock -ModuleName OrVip Register-ScheduledTask { $script:registered += [pscustomobject]@{ Name = $TaskName; Force = [bool]$Force; Action = $Action } }
         Mock -ModuleName OrVip Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName; Actions = @($script:registered[-1].Action) } }
         Register-OrVipBackupTask | Should -Be $name
@@ -577,6 +577,34 @@ Describe 'Backups (P0)' {
         $f = $null
         try { Register-OrVipBackupTask | Out-Null } catch { $f = Resolve-OrVipFailure $_ }
         $f.Key | Should -Be 'error.backupSchedule'
+    }
+    It 'registers a real task in Windows Task Scheduler, replaces it in place, and it reads back as configured' -Skip:($env:ORVIP_TEST_REAL_TASK_SCHEDULER -ne '1') {
+        # Only where the CI workflow asks for it (ORVIP_TEST_REAL_TASK_SCHEDULER=1): this registers a
+        # real task for the current user, named after this test's temporary folder, and removes it.
+        $name = InModuleScope OrVip { Get-OrVipBackupTaskName }
+        try {
+            Register-OrVipBackupTask -At '03:17' | Should -Be $name
+            Register-OrVipBackupTask -At '03:18' | Should -Be $name
+            $t = @(Get-ScheduledTask -TaskName $name)
+            $t.Count | Should -Be 1
+            @($t[0].Actions).Count | Should -Be 1
+            $t[0].Actions[0].Execute | Should -Match 'WindowsPowerShell\\v1\.0\\powershell\.exe$'
+            $t[0].Actions[0].Arguments | Should -Match '-File ".+\\backup-or-vip\.ps1" -Scheduled$'
+            $t[0].Actions[0].WorkingDirectory | Should -Be $script:root
+            [string]$t[0].Settings.MultipleInstances | Should -Be 'IgnoreNew'
+            $t[0].Settings.StartWhenAvailable | Should -BeTrue
+            $t[0].Settings.ExecutionTimeLimit | Should -Be 'PT3H'
+            [string]$t[0].Principal.LogonType | Should -Be 'Interactive'
+            [string]$t[0].Principal.RunLevel | Should -Be 'Limited'
+            @($t[0].Triggers).Count | Should -Be 1
+            ([datetime]$t[0].Triggers[0].StartBoundary).ToString('HH:mm') | Should -Be '03:18'
+            $status = Get-OrVipBackupTask
+            $status.Registered | Should -BeTrue
+            $status.Name | Should -Be $name
+        } finally {
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        @(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue).Count | Should -Be 0
     }
     It 'the task name differs between installation folders' {
         $a = InModuleScope OrVip { Get-OrVipBackupTaskName }
