@@ -60,6 +60,9 @@ jobs:
 
       - name: Unit tests (Pester 5)
         shell: powershell
+        env:
+          # Also register (and remove) one real task in Windows Task Scheduler.
+          ORVIP_TEST_REAL_TASK_SCHEDULER: "1"
         run: |
           Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
           Import-Module Pester -MinimumVersion 5.5.0
@@ -82,6 +85,13 @@ jobs:
           & $psql.FullName -U postgres -h localhost -c "CREATE DATABASE installation_manager OWNER ims;"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "ORVIP_TEST_PG_SERVICE=$($svc.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # Backups in external mode need pg_dump.exe / pg_restore.exe on PATH (as documented): for the
+          # following steps, and in the user's saved PATH for a backup started by Task Scheduler.
+          $bin = Split-Path $psql.FullName
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          [Environment]::SetEnvironmentVariable('Path', ((@($userPath, $bin) | Where-Object { $_ }) -join ';'), 'User')
+          & (Join-Path $bin 'pg_dump.exe') --version
 
       - name: Launcher scenarios (first launch, stop, restart, failures)
         shell: powershell

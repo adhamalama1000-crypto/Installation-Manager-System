@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { checkTestDatabaseConfig } from "./test-database-guard";
 
 /** Minimal .env reader (avoids a dotenv dependency). Real environment variables win. */
 export function loadEnvFile() {
@@ -11,10 +12,12 @@ export function loadEnvFile() {
   }
 }
 
+/**
+ * TEST_DATABASE_URL, after the shared safety guard (tests/test-database-guard.ts). The global setup
+ * (before `prisma migrate deploy`) and every test file's setup (before any database client exists)
+ * call this first, so nothing reaches a database the guard refuses.
+ */
 export function testDatabaseUrl(): string {
   loadEnvFile();
-  const url = process.env.TEST_DATABASE_URL;
-  if (!url) throw new Error("TEST_DATABASE_URL is not set. Integration tests need a separate, disposable database.");
-  if (url === process.env.DATABASE_URL) throw new Error("TEST_DATABASE_URL must differ from DATABASE_URL - the tests wipe it.");
-  return url;
+  return checkTestDatabaseConfig(process.env);
 }

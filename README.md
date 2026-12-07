@@ -75,15 +75,20 @@ On a Windows 10/11 office PC, run `scripts\windows\Setup OR VIP.cmd` once. It in
 # 1. Install dependencies
 npm install
 
-# 2. Start PostgreSQL (or use your own server - see below)
-docker compose up -d          # creates installation_manager and installation_manager_test on port 5433
+# 2. Start PostgreSQL (or use your own server - see below). Choose your own development password:
+#    docker-compose.yml contains none, and a new database is not created without one.
+IMS_DB_ADMIN_PASSWORD='choose-a-dev-password' docker compose up -d   # installation_manager and installation_manager_test on 127.0.0.1:5433
 
 # 3. Configure environment
-cp .env.example .env          # then edit the values; for the compose database use:
-#   DATABASE_URL="postgresql://ims:ims_dev_password@localhost:5433/installation_manager?schema=public"
-#   TEST_DATABASE_URL="postgresql://ims:ims_dev_password@localhost:5433/installation_manager_test?schema=public"
-# The compose database listens on host port 5433, so it can run next to another PostgreSQL on 5432;
-# set IMS_DB_PORT to use another port (and the same port in .env).
+cp .env.example .env          # then edit the values; for the compose database use your password:
+#   DATABASE_URL="postgresql://ims:choose-a-dev-password@localhost:5433/installation_manager?schema=public"
+#   TEST_DATABASE_URL="postgresql://ims:choose-a-dev-password@localhost:5433/installation_manager_test?schema=public"
+# The compose database listens on 127.0.0.1:5433 only, so it can run next to another PostgreSQL on 5432;
+# set IMS_DB_PORT to use another port (and the same port in .env). In this Docker setup "ims" is the
+# container's PostgreSQL SUPERUSER, and development uses it for both DATABASE_URL and
+# TEST_DATABASE_URL (two separate databases). That is acceptable only for this throwaway local
+# container; the Windows launcher's installations connect as the restricted role "ims_app" instead
+# (docs/OR_VIP_WINDOWS_LAUNCHER.md, "Database access"), and your own PostgreSQL uses two roles (below).
 
 # 4. Create the schema and load demo data
 npm run db:migrate
@@ -94,15 +99,30 @@ npm run dev                   # http://localhost:3000
 # On Windows PowerShell, run npm as npm.cmd if scripts are blocked (npm.cmd run dev).
 ```
 
-Using your own PostgreSQL instead of Docker:
+Using your own PostgreSQL instead of Docker (run as a superuser, once):
 
 ```sql
+-- The development role: owns the development database (npm run dev, DATABASE_URL). No CREATEROLE.
 CREATE ROLE ims WITH LOGIN PASSWORD 'choose-a-password' CREATEDB;
 CREATE DATABASE installation_manager OWNER ims;
-CREATE DATABASE installation_manager_test OWNER ims;
+REVOKE ALL ON DATABASE installation_manager FROM PUBLIC;
+
+-- A separate role for the test suite only (TEST_DATABASE_URL). PostgreSQL 16 or later.
+CREATE ROLE ims_test WITH LOGIN PASSWORD 'choose-another-password' CREATEROLE;
+CREATE DATABASE installation_manager_test OWNER ims_test;
+REVOKE ALL ON DATABASE installation_manager_test FROM PUBLIC;
 ```
 
-`CREATEDB` is only needed for `prisma migrate dev` (which uses a temporary shadow database while you develop schema changes); `npm run db:migrate` (`prisma migrate deploy`) does not need it.
+and in `.env`:
+
+```bash
+DATABASE_URL="postgresql://ims:choose-a-password@localhost:5432/installation_manager?schema=public"
+TEST_DATABASE_URL="postgresql://ims_test:choose-another-password@localhost:5432/installation_manager_test?schema=public"
+```
+
+Neither role is a superuser. `ims` needs `CREATEDB` only for `prisma migrate dev` (which uses a temporary shadow database while you develop schema changes); `npm run db:migrate` (`prisma migrate deploy`) does not need it. `ims_test` needs `CREATEROLE` only because the database-permission tests (`tests/integration/db-runtime-*.test.ts`) create a short-lived restricted role, check what it can and cannot do, and drop it again. Keep the two apart: the application and `npm run dev` never use `ims_test`, and `ims` cannot create roles. Since PostgreSQL 16, `CREATEROLE` only lets `ims_test` manage the roles it creates itself; before 16 it lets a role give itself built-in roles such as `pg_execute_server_program`, which is as powerful as a superuser, so the tests refuse a non-superuser `CREATEROLE` role on PostgreSQL 14 or 15 (use 16+, or a superuser on a disposable server). Both URLs must name different databases.
+
+**Test database safety.** Before anything touches the database (migrations, wiping, roles), the tests check `TEST_DATABASE_URL` (`tests/test-database-guard.ts`): the database must be exactly `installation_manager_test`; the host must be this computer (`localhost`, `127.x.x.x`, `::1` or a local socket); and it must not be the `DATABASE_URL` database. A test server on another host is refused unless you set `IMS_ALLOW_REMOTE_TEST_DATABASE=true` (only for a disposable server; every run then prints a notice; CI and the setups above never set it). If the role lacks what they need, they fail with a message saying so; they are never skipped. The application itself never needs `CREATEDB` or `CREATEROLE`.
 
 Useful scripts:
 
@@ -292,7 +312,7 @@ What is covered:
 - **ERP inventory**: catalogue validation and SKU / barcode uniqueness, warehouses and vans, every document type, negative-stock refusal (also in the database), units and serials, reversals, immutability triggers, simultaneous postings and duplicate requests, stocktakes from snapshot to approved adjustment, access by role, the API and the browser flows in both languages (details in [docs/INVENTORY.md](docs/INVENTORY.md#testing)).
 - **Localization**: both dictionaries have the same keys and placeholders, every stored enum value has a name in both languages, Arabic plural forms, encoded server messages, Arabic dates and amounts; the API answers in Arabic by default and keeps a browser's chosen language at sign-in.
 
-CI (`.github/workflows/ci.yml`) runs lint, typecheck, all tests, the production build and the browser tests against PostgreSQL 16.
+CI (`.github/workflows/ci.yml`) runs lint, typecheck, all tests, the production build and the browser tests against PostgreSQL 16. Its database user is the service container's superuser, so CI does not exercise the non-superuser (`CREATEROLE` on PostgreSQL 16+) provisioning path of the database-permission tests; run those with the two-role setup above to cover it.
 
 ## Deployment
 
@@ -312,7 +332,7 @@ Production checklist:
 
 - Serve over **HTTPS** and set `APP_URL` to the public `https://` URL. Session cookies are marked `Secure` for requests that arrive over HTTPS: directly, with `X-Forwarded-Proto: https` from the proxy, or for the `APP_URL` host. Have the proxy send `X-Forwarded-Proto`.
 - Behind a reverse proxy that appends `X-Forwarded-For`, set `TRUSTED_PROXY_HOPS=1` (the number of such proxies) and block direct access to the app's port; that turns on the per-address sign-in limit. Without it the header is ignored, because any client can send it; the per-account and global limits apply regardless. See [docs/AUTH_AND_REQUEST_SECURITY.md](docs/AUTH_AND_REQUEST_SECURITY.md) for sign-in limits, the password worker pool and request body limits.
-- Back up the PostgreSQL database and the upload folder (`UPLOAD_DIR`) regularly, at the same time.
+- Back up the PostgreSQL database and the upload folder (`UPLOAD_DIR`) regularly, at the same time. `scripts/backup.ts` makes one verified backup generation of both (dump checked with `pg_restore`, every file hashed, manifest written last); the Windows launcher runs it daily and before every database update (docs/OR_VIP_WINDOWS_LAUNCHER.md, "Backups"). Keep a copy on another device.
 - Check-ins need **HTTPS**: browsers only give the phone's location to secure pages (and `localhost`). Without it, check-ins are recorded without a location and shown as such.
 - Late alerts: set `CRON_SECRET` (16+ characters) and call `POST /api/cron/late-check` with `Authorization: Bearer <CRON_SECRET>` every 15 minutes. On Windows:
   ```bat

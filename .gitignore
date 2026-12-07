@@ -18,3 +18,7 @@ storage/
 
 # Windows launcher state, logs and pre-update database backups (per computer; never commit)
 .orvip/
+
+# Launcher copies of .env (they hold database credentials) and temporary files of interrupted writes
+.env.backup-*
+*.orvip-*.tmp

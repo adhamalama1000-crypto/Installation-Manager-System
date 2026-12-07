@@ -1,16 +1,23 @@
-# Local PostgreSQL for development and tests:  docker compose up -d
-# Published on host port 5433 so it does not collide with another PostgreSQL on 5432 (for example
-# a separate inventory project). Choose another port with IMS_DB_PORT=5434 docker compose up -d.
+# PostgreSQL for OR VIP (the Windows launcher's bundled database) and for local development.
+#
+# - Published on 127.0.0.1 only (host port 5433, so it can run next to another PostgreSQL on 5432):
+#   other computers on the network cannot connect to it. Choose another port with IMS_DB_PORT.
+# - No password is stored here. IMS_DB_ADMIN_PASSWORD sets the password of the bootstrap
+#   (superuser) role "ims" when the data volume is created for the first time; without it the
+#   container refuses to create a new database, so there is never a known default password. An
+#   existing volume keeps its role passwords (the launcher manages them, see
+#   docs/OR_VIP_WINDOWS_LAUNCHER.md). Development: IMS_DB_ADMIN_PASSWORD=<your own> docker compose up -d
+# - The application itself connects as the restricted runtime role "ims_app" (scripts/db-roles.ts).
 services:
   db:
     image: postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_USER: ims
-      POSTGRES_PASSWORD: ims_dev_password
+      POSTGRES_PASSWORD: ${IMS_DB_ADMIN_PASSWORD:-}
       POSTGRES_DB: installation_manager
     ports:
-      - "${IMS_DB_PORT:-5433}:5432"
+      - "127.0.0.1:${IMS_DB_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
