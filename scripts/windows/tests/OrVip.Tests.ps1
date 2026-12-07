@@ -388,6 +388,184 @@ Describe 'Missing .env: reported, never restored (review blocker B1)' {
     }
 }
 
+Describe 'Backups (P0)' {
+    BeforeEach {
+        $script:root = Join-Path $TestDrive ('or vip ' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:root | Out-Null
+        InModuleScope OrVip -Parameters @{ root = $script:root } {
+            param($root)
+            $script:SavedRoot = $script:Root
+            $script:SavedBackupDir = $script:BackupDir
+            $script:Root = $root
+            $script:BackupDir = Join-Path $root '.orvip\backups'
+        }
+        $script:backups = Join-Path $script:root '.orvip\backups'
+        $script:node = @{ Node = 'C:\node\node.exe' }
+        $script:okOutput = "BACKUP=ok id=20261130-023000-manual files=2 deleted=0`r`n"
+    }
+    AfterEach {
+        InModuleScope OrVip {
+            $script:Root = $script:SavedRoot
+            $script:BackupDir = $script:SavedBackupDir
+        }
+        Remove-Item Env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -ErrorAction SilentlyContinue
+    }
+
+    It 'finds the uploads folder the application uses (default, relative, absolute, with spaces)' {
+        Get-OrVipUploadDir @{} | Should -Be (Join-Path $script:root 'storage\uploads')
+        Get-OrVipUploadDir @{ UPLOAD_DIR = 'data\my uploads' } | Should -Be (Join-Path $script:root 'data\my uploads')
+        Get-OrVipUploadDir @{ UPLOAD_DIR = 'D:\OR VIP files' } | Should -Be 'D:\OR VIP files'
+    }
+    It 'reads the program commit from .git without git, and returns nothing when unknown' {
+        Get-OrVipAppCommit | Should -Be ''
+        New-Item -ItemType Directory -Path (Join-Path $script:root '.git\refs\heads') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $script:root '.git\HEAD'), "ref: refs/heads/main`n")
+        [System.IO.File]::WriteAllText((Join-Path $script:root '.git\refs\heads\main'), ('a' * 40) + "`n")
+        Get-OrVipAppCommit | Should -Be ('a' * 40)
+    }
+    It 'makes the backup folder private (inheritance off, only the current user)' {
+        Initialize-OrVipBackupDir
+        $acl = Get-Acl -LiteralPath $script:backups
+        $acl.AreAccessRulesProtected | Should -BeTrue
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        @($acl.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -ne $me }).Count | Should -Be 0
+    }
+    It 'refuses to back up when the folder cannot be made private' {
+        Mock -ModuleName OrVip Set-OrVipPrivateAccess { throw (New-Object System.UnauthorizedAccessException 'Attempted to perform an unauthorized operation.') }
+        Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
+        Mock -ModuleName OrVip Find-OrVipTool { 'C:\pg\bin\' + $Name }
+        $f = $null
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        $f.Key | Should -Be 'error.backupPermissions'
+        Should -Invoke -ModuleName OrVip Invoke-OrVipCommand -Times 0
+    }
+    It 'external database: refuses without pg_dump.exe / pg_restore.exe, never runs anything' {
+        Mock -ModuleName OrVip Find-OrVipTool { if ($Name -eq 'pg_dump.exe') { 'C:\pg\bin\pg_dump.exe' } else { $null } }
+        Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
+        $f = $null
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        $f.Key | Should -Be 'error.backupToolMissing'
+        Should -Invoke -ModuleName OrVip Invoke-OrVipCommand -Times 0
+    }
+    It 'passes the configuration to scripts/backup.ts through the environment only, and returns the generation id' {
+        $script:seen = $null
+        Mock -ModuleName OrVip Invoke-OrVipCommand { $script:seen = @{ Args = $Arguments; Env = $Environment }; @{ ExitCode = 0; Output = "BACKUP=ok id=20261130-023000-before-migrate files=0 deleted=0`r`nWARNING=The uploads folder does not exist yet; no files were backed up.`r`n" } }
+        $id = Invoke-OrVipBackup -Node $script:node -Mode 'docker' -DockerCli 'C:\Program Files\Docker\docker.exe' -Project 'or vip' -Reason 'before-migrate' -MigrationUrl 'postgresql://ims:Secret1234567890Secret1234567890@localhost:5433/installation_manager'
+        $id | Should -Be '20261130-023000-before-migrate'
+        ($script:seen.Args -join ' ') | Should -Not -Match 'Secret1234567890'
+        $script:seen.Args[1] | Should -Be 'scripts/backup.ts'
+        $script:seen.Args[2] | Should -Be 'run'
+        $script:seen.Env.ORVIP_BACKUP_MODE | Should -Be 'docker'
+        $script:seen.Env.ORVIP_BACKUP_COMPOSE_PROJECT | Should -Be 'or vip'
+        $script:seen.Env.ORVIP_BACKUP_REASON | Should -Be 'before-migrate'
+        $script:seen.Env.ORVIP_BACKUP_ROOT | Should -Be $script:backups
+        (Get-OrVipWarnings) -join ' ' | Should -Match 'uploads folder does not exist'
+    }
+    It 'never treats a failed or unclear result as a backup' {
+        Mock -ModuleName OrVip Find-OrVipTool { 'C:\pg\bin\' + $Name }
+        foreach ($case in @(@{ ExitCode = 1; Output = 'BACKUP=failed' }, @{ ExitCode = 0; Output = '' }, @{ ExitCode = 1; Output = 'BACKUP=ok id=20261130-023000-manual' })) {
+            $script:case = $case
+            Mock -ModuleName OrVip Invoke-OrVipCommand { $script:case }
+            $f = $null
+            try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+            $f.Key | Should -Be 'error.backupFailed'
+        }
+        Mock -ModuleName OrVip Invoke-OrVipCommand { @{ ExitCode = 3; Output = 'BACKUP=busy' } }
+        $f = $null
+        try { Invoke-OrVipBackup -Node $script:node -Mode 'external' -Db @{ Url = 'postgresql://u:p@localhost/db' } } catch { $f = Resolve-OrVipFailure $_ }
+        $f.Key | Should -Be 'error.backupBusy'
+    }
+    It 'blocks the database update when the backup fails; only the exact opt-in lets it run, with a warning' {
+        Mock -ModuleName OrVip Invoke-OrVipPrisma { if ($Arguments[1] -eq 'status') { @{ ExitCode = 1; Output = 'Following migration have not yet been applied: 20261127090000_x' } } else { @{ ExitCode = 0; Output = 'applied' } } }
+        Mock -ModuleName OrVip Read-OrVipEnvFile { @{} }
+        Mock -ModuleName OrVip Backup-OrVipDatabase { Throw-OrVip 'error.backupFailed' 'Migrations' }
+        $db = @{ Url = 'postgresql://u:p@db.example.com/db'; Host = 'db.example.com'; Port = 5432 }
+        foreach ($phrase in @($null, 'yes', 'i-accept-updating-without-a-backup')) {
+            if ($phrase) { $env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP = $phrase } else { Remove-Item Env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -ErrorAction SilentlyContinue }
+            $f = $null
+            try { Update-OrVipDatabase $script:node 'external' '' '' $db | Out-Null } catch { $f = Resolve-OrVipFailure $_ }
+            $f.Key | Should -Be 'error.backupFailed'
+        }
+        Should -Invoke -ModuleName OrVip Invoke-OrVipPrisma -Times 0 -ParameterFilter { $Arguments[1] -eq 'deploy' }
+        $env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP = 'I-ACCEPT-UPDATING-WITHOUT-A-BACKUP'
+        Update-OrVipDatabase $script:node 'external' '' '' $db | Should -Be 'migrated'
+        Should -Invoke -ModuleName OrVip Invoke-OrVipPrisma -Times 1 -ParameterFilter { $Arguments[1] -eq 'deploy' }
+        (Get-OrVipWarnings) -join ' ' | Should -Match 'WITHOUT a backup'
+    }
+    It 'schedules one task per folder, replaces it in place when run again, and checks that Windows has it' {
+        $name = InModuleScope OrVip { Get-OrVipBackupTaskName }
+        $name | Should -Match '^OR VIP daily backup [0-9A-F]{12}$'
+        $script:registered = @()
+        Mock -ModuleName OrVip New-ScheduledTaskAction { [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory } }
+        Mock -ModuleName OrVip New-ScheduledTaskTrigger { 'trigger' }
+        Mock -ModuleName OrVip New-ScheduledTaskSettingsSet { 'settings' }
+        Mock -ModuleName OrVip New-ScheduledTaskPrincipal { 'principal' }
+        Mock -ModuleName OrVip Register-ScheduledTask { $script:registered += [pscustomobject]@{ Name = $TaskName; Force = [bool]$Force; Action = $Action } }
+        Mock -ModuleName OrVip Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName; Actions = @($script:registered[-1].Action) } }
+        Register-OrVipBackupTask | Should -Be $name
+        Register-OrVipBackupTask -At '01:15' | Should -Be $name
+        $script:registered.Count | Should -Be 2
+        @($script:registered | Where-Object { -not $_.Force }).Count | Should -Be 0
+        @($script:registered.Name | Sort-Object -Unique).Count | Should -Be 1
+        $script:registered[0].Action.Arguments | Should -Match '-File ".+\\backup-or-vip\.ps1" -Scheduled$'
+        $script:registered[0].Action.WorkingDirectory | Should -Be $script:root
+        # A task that cannot be found afterwards is an error, not a success.
+        Mock -ModuleName OrVip Get-ScheduledTask { $null }
+        $f = $null
+        try { Register-OrVipBackupTask | Out-Null } catch { $f = Resolve-OrVipFailure $_ }
+        $f.Key | Should -Be 'error.backupSchedule'
+        Mock -ModuleName OrVip Register-ScheduledTask { throw 'Access is denied.' }
+        $f = $null
+        try { Register-OrVipBackupTask | Out-Null } catch { $f = Resolve-OrVipFailure $_ }
+        $f.Key | Should -Be 'error.backupSchedule'
+    }
+    It 'the task name differs between installation folders' {
+        $a = InModuleScope OrVip { Get-OrVipBackupTaskName }
+        InModuleScope OrVip { $script:Root = 'D:\Another OR VIP' }
+        $b = InModuleScope OrVip { Get-OrVipBackupTaskName }
+        $a | Should -Not -Be $b
+    }
+    It 'reports the newest good backup, an unreadable one, a failed last run and a stale backup' {
+        $gens = Join-Path $script:backups 'generations'
+        foreach ($id in @('20261128-023000-scheduled', '20261129-023000-scheduled')) {
+            New-Item -ItemType Directory -Path (Join-Path $gens $id) -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $gens "$id\manifest.json"), ('{"format":1,"id":"' + $id + '","status":"complete","completedAt":"' + $id.Substring(0, 4) + '-11-' + $id.Substring(6, 2) + 'T02:31:00.000Z"}'))
+        }
+        New-Item -ItemType Directory -Path (Join-Path $gens '20261130-023000-scheduled') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $gens '20261130-023000-scheduled\manifest.json'), '{ broken')
+        [System.IO.File]::WriteAllText((Join-Path $script:backups 'last-result.json'), '{"status":"failed","error":"pg_dump failed: postgresql://ims:Leak12345@db"}')
+        $h = Get-OrVipBackupHealth
+        $h.LatestId | Should -Be '20261129-023000-scheduled'
+        $h.Unreadable | Should -Be 1
+        $h.LastStatus | Should -Be 'failed'
+        $h.LastError | Should -Not -Match 'Leak12345'
+        Test-OrVipBackupFreshness -Now ([DateTime]'2026-12-05T00:00:00Z') | Out-Null
+        $w = (Get-OrVipWarnings) -join ' '
+        $w | Should -Match 'last backup failed'
+        $w | Should -Match 'more than 48 hours old'
+    }
+    It 'the newest backup is the highest sequence number, not the newest name, and a clock behind it is reported' {
+        $gens = Join-Path $script:backups 'generations'
+        # 20261129 was made first (sequence 7); 20190101 was made later with the clock reset to 2019 (sequence 8).
+        $made = @(@('20261129-023000-scheduled', 7, '2026-11-29T02:31:00.000Z'), @('20190101-000000-manual', 8, '2019-01-01T00:01:00.000Z'))
+        foreach ($g in $made) {
+            New-Item -ItemType Directory -Path (Join-Path $gens $g[0]) -Force | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $gens ($g[0] + '\manifest.json')), ('{"format":1,"id":"' + $g[0] + '","sequence":' + $g[1] + ',"status":"complete","completedAt":"' + $g[2] + '"}'))
+        }
+        $h = Get-OrVipBackupHealth
+        $h.LatestId | Should -Be '20190101-000000-manual'
+        $h.LatestSequence | Should -Be 8
+        # Now the clock is right again (2026): the newest backup is old, and that is reported.
+        Test-OrVipBackupFreshness -Now ([DateTime]'2026-11-30T00:00:00Z') | Out-Null
+        (Get-OrVipWarnings) -join ' ' | Should -Match 'more than 48 hours old \(20190101-000000-manual\)'
+        # A clock that is behind the newest backup is reported.
+        New-Item -ItemType Directory -Path (Join-Path $gens '20261130-023000-scheduled') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $gens '20261130-023000-scheduled\manifest.json'), '{"format":1,"id":"20261130-023000-scheduled","sequence":9,"status":"complete","completedAt":"2026-11-30T02:31:00.000Z"}')
+        Test-OrVipBackupFreshness -Now ([DateTime]'2025-01-01T00:00:00Z') | Out-Null
+        (Get-OrVipWarnings) -join ' ' | Should -Match 'computer clock is behind the newest backup \(20261130-023000-scheduled\)'
+    }
+}
+
 Describe 'Resolve-OrVipDatabaseMode' {
     It 'uses docker for a local database when docker-compose.yml exists' {
         Resolve-OrVipDatabaseMode @{ databaseMode = 'auto' } @{ IsLocal = $true } | Should -Be 'docker'

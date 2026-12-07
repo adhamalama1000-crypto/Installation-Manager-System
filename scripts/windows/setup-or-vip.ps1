@@ -21,12 +21,15 @@
   docker (default when Docker Desktop is installed) or external (your own PostgreSQL server).
 .PARAMETER StartWithWindows
   Also start OR VIP when this Windows user signs in.
+.PARAMETER SkipBackupSchedule
+  Do not create the daily backup task (backups can still be made with "Backup OR VIP").
 #>
 [CmdletBinding()]
 param(
     [switch]$NonInteractive,
     [ValidateSet('', 'docker', 'external')][string]$DatabaseMode = '',
     [switch]$StartWithWindows,
+    [switch]$SkipBackupSchedule,
     [switch]$SkipShortcut,
     [switch]$NoBrowser
 )
@@ -254,9 +257,19 @@ try {
     $build = Update-OrVipBuild $req.Node $req.Config $status
     Write-Host ('Production build: ' + $build) -ForegroundColor Green
 
-    Write-Section '7/7 Desktop icon and first start'
+    Write-Section '7/7 Desktop icon, daily backup and first start'
     if (-not $SkipShortcut) {
         & (Join-Path $PSScriptRoot 'create-desktop-shortcut.ps1') -StartWithWindows:$StartWithWindows
+    }
+    if (-not $SkipBackupSchedule) {
+        try {
+            $taskName = Register-OrVipBackupTask
+            Write-Host ('Daily backup scheduled (task "{0}"). Check it with scripts\windows\backup-or-vip.ps1 -Status.' -f $taskName) -ForegroundColor Green
+        } catch {
+            $f = Resolve-OrVipFailure $_
+            Write-Host $f.Text.en -ForegroundColor Yellow
+            Add-OrVipWarning ($f.Text.en + ' ' + $f.Detail)
+        }
     }
     $result = Start-OrVipSystem -Report $report -NoBrowser:$NoBrowser
 } catch {

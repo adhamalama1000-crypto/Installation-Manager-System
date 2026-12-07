@@ -219,6 +219,22 @@
     "en": "The safety backup before the database update failed, so the update was not applied.",
     "ar": "فشلت النسخة الاحتياطية قبل تحديث قاعدة البيانات، لذلك لم يتم تطبيق التحديث."
   },
+  "error.backupToolMissing": {
+    "en": "pg_dump.exe and pg_restore.exe (PostgreSQL client tools) were not found, so no verified backup can be made and the database update was not applied. Install the PostgreSQL client tools of the server's version and add their bin folder to PATH.",
+    "ar": "لم يتم العثور على pg_dump.exe و pg_restore.exe (أدوات عميل PostgreSQL)، لذلك لا يمكن إنشاء نسخة احتياطية موثقة ولم يتم تطبيق تحديث قاعدة البيانات. ثبّت أدوات عميل PostgreSQL بنفس إصدار الخادم وأضف مجلد bin الخاص بها إلى PATH."
+  },
+  "error.backupPermissions": {
+    "en": "The backup folder (.orvip\\backups) could not be made private to this Windows user, so no backup was made. Run OR VIP as the Windows user who installed it.",
+    "ar": "تعذّر جعل مجلد النسخ الاحتياطية (.orvip\\backups) خاصاً بمستخدم Windows هذا، لذلك لم يتم إنشاء نسخة احتياطية. شغّل OR VIP بمستخدم Windows الذي قام بتثبيته."
+  },
+  "error.backupBusy": {
+    "en": "Another backup is already running. Try again when it has finished.",
+    "ar": "توجد نسخة احتياطية أخرى قيد التشغيل. حاول مرة أخرى بعد انتهائها."
+  },
+  "error.backupSchedule": {
+    "en": "The daily backup could not be scheduled in Windows Task Scheduler. Backups can still be made with 'Backup OR VIP'.",
+    "ar": "تعذّرت جدولة النسخ الاحتياطي اليومي في برنامج جدولة المهام في Windows. لا يزال بالإمكان إنشاء نسخ احتياطية باستخدام 'Backup OR VIP'."
+  },
   "error.buildFailed": {
     "en": "Preparing the application failed.",
     "ar": "فشل تجهيز النظام."

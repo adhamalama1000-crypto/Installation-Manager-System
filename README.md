@@ -332,7 +332,7 @@ Production checklist:
 
 - Serve over **HTTPS** and set `APP_URL` to the public `https://` URL. Session cookies are marked `Secure` for requests that arrive over HTTPS: directly, with `X-Forwarded-Proto: https` from the proxy, or for the `APP_URL` host. Have the proxy send `X-Forwarded-Proto`.
 - Behind a reverse proxy that appends `X-Forwarded-For`, set `TRUSTED_PROXY_HOPS=1` (the number of such proxies) and block direct access to the app's port; that turns on the per-address sign-in limit. Without it the header is ignored, because any client can send it; the per-account and global limits apply regardless. See [docs/AUTH_AND_REQUEST_SECURITY.md](docs/AUTH_AND_REQUEST_SECURITY.md) for sign-in limits, the password worker pool and request body limits.
-- Back up the PostgreSQL database and the upload folder (`UPLOAD_DIR`) regularly, at the same time.
+- Back up the PostgreSQL database and the upload folder (`UPLOAD_DIR`) regularly, at the same time. `scripts/backup.ts` makes one verified backup generation of both (dump checked with `pg_restore`, every file hashed, manifest written last); the Windows launcher runs it daily and before every database update (docs/OR_VIP_WINDOWS_LAUNCHER.md, "Backups"). Keep a copy on another device.
 - Check-ins need **HTTPS**: browsers only give the phone's location to secure pages (and `localhost`). Without it, check-ins are recorded without a location and shown as such.
 - Late alerts: set `CRON_SECRET` (16+ characters) and call `POST /api/cron/late-check` with `Authorization: Bearer <CRON_SECRET>` every 15 minutes. On Windows:
   ```bat

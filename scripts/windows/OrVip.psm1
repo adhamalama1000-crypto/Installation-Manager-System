@@ -1014,34 +1014,210 @@ function Get-OrVipMigrationState {
     return 'Unknown'
 }
 
-function Backup-OrVipDatabase {
-    param([string]$Mode, [string]$DockerCli, [string]$Project, [hashtable]$Db, [hashtable]$Node)
-    $file = Join-Path $script:BackupDir ('before-migrate-{0}.dump' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    if ($Mode -eq 'docker') {
-        # pg_dump inside the container writes to its standard output, which cmd.exe saves to the
-        # file byte for byte. It runs as the bootstrap role: the application's restricted role
-        # cannot read everything (for example Prisma's migration history).
-        $compose = Get-OrVipComposeDatabase
-        $dump = Invoke-OrVipCommand -FilePath $DockerCli -Arguments @('compose', '-p', $Project, 'exec', '-T', 'db', 'pg_dump', '-U', $compose.User, '-d', $compose.Database, '-Fc') -LogName 'backup' -TimeoutSec 1800 -StdoutFile $file
-        if ($dump.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -eq 0) {
-            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-            Throw-OrVip 'error.backupFailed' 'Migrations' @{} (Get-OrVipLastLines $dump.Output 6)
+<#
+  Backups (P0): every backup is one verified generation (database dump + uploaded files + manifest)
+  made by scripts/backup.ts, under .orvip\backups\generations\<id>. See docs/OR_VIP_WINDOWS_LAUNCHER.md,
+  "Backups". Older before-migrate-*.dump files are left as they are.
+#>
+$script:BackupBypassPhrase = 'I-ACCEPT-UPDATING-WITHOUT-A-BACKUP'
+
+<# The uploads folder the application uses: UPLOAD_DIR from .env (relative to the program folder), else storage\uploads. #>
+function Get-OrVipUploadDir {
+    param([hashtable]$EnvValues = @{})
+    $dir = [string]$EnvValues['UPLOAD_DIR']
+    if (-not $dir) { return (Join-Path $script:Root 'storage\uploads') }
+    if ([System.IO.Path]::IsPathRooted($dir)) { return $dir }
+    return [System.IO.Path]::GetFullPath((Join-Path $script:Root $dir))
+}
+
+<# The program's commit, read from .git without needing git installed; '' when unknown. #>
+function Get-OrVipAppCommit {
+    try {
+        $git = Join-Path $script:Root '.git'
+        $head = Join-Path $git 'HEAD'
+        if (-not (Test-Path -LiteralPath $head -PathType Leaf)) { return '' }
+        $text = ([System.IO.File]::ReadAllText($head)).Trim()
+        if ($text -match '^[0-9a-f]{40}$') { return $text }
+        if ($text -match '^ref:\s*(\S+)$') {
+            $ref = $Matches[1]
+            $refFile = Join-Path $git ($ref -replace '/', '\')
+            if (Test-Path -LiteralPath $refFile -PathType Leaf) { return ([System.IO.File]::ReadAllText($refFile)).Trim() }
+            $packed = Join-Path $git 'packed-refs'
+            if (Test-Path -LiteralPath $packed) {
+                foreach ($line in [System.IO.File]::ReadAllLines($packed)) { if ($line -match ('^([0-9a-f]{40}) ' + [regex]::Escape($ref) + '$')) { return $Matches[1] } }
+            }
         }
+    } catch { }
+    return ''
+}
+
+<# Creates .orvip\backups if needed and makes it private (current Windows user only). Throws error.backupPermissions. #>
+function Initialize-OrVipBackupDir {
+    try {
+        if (-not (Test-Path -LiteralPath $script:BackupDir)) { New-Item -ItemType Directory -Path $script:BackupDir -Force | Out-Null }
+        Set-OrVipPrivateAccess $script:BackupDir
+        if (-not (Get-Acl -LiteralPath $script:BackupDir).AreAccessRulesProtected) { throw 'inherited permissions are still in effect' }
+    } catch {
+        Throw-OrVip 'error.backupPermissions' 'Migrations' @{} ([string]$_.Exception.Message)
+    }
+}
+
+<#
+  Makes one backup generation and returns its id. Throws error.backupToolMissing (external mode
+  without pg_dump.exe / pg_restore.exe), error.backupPermissions, error.backupBusy (another backup
+  is running) or error.backupFailed. Never reports a failed backup as made.
+#>
+function Invoke-OrVipBackup {
+    param(
+        [Parameter(Mandatory)][hashtable]$Node,
+        [Parameter(Mandatory)][string]$Mode,
+        [string]$DockerCli = '',
+        [string]$Project = '',
+        [hashtable]$Db = @{},
+        [ValidateSet('manual', 'scheduled', 'before-migrate')][string]$Reason = 'manual',
+        [string]$MigrationUrl = '',
+        [hashtable]$EnvValues = @{}
+    )
+    $backupEnv = @{
+        ORVIP_BACKUP_ROOT = $script:BackupDir
+        ORVIP_BACKUP_UPLOAD_DIR = (Get-OrVipUploadDir $EnvValues)
+        ORVIP_BACKUP_REASON = $Reason
+        ORVIP_BACKUP_MODE = $Mode
+        ORVIP_BACKUP_APP_COMMIT = (Get-OrVipAppCommit)
+    }
+    if ($MigrationUrl) { $backupEnv.ORVIP_BACKUP_MIGRATION_URL = $MigrationUrl }
+    if ($Mode -eq 'docker') {
+        if (-not $DockerCli -or -not $Project) { Throw-OrVip 'error.backupFailed' 'Migrations' @{} 'Docker is not available for the backup.' }
+        $compose = Get-OrVipComposeDatabase
+        $backupEnv.ORVIP_BACKUP_DOCKER = $DockerCli
+        $backupEnv.ORVIP_BACKUP_COMPOSE_PROJECT = $Project
+        $backupEnv.ORVIP_BACKUP_DB_USER = $compose.User
+        $backupEnv.ORVIP_BACKUP_DB_NAME = $compose.Database
     } else {
         $pgDump = Find-OrVipTool 'pg_dump.exe'
-        if (-not $pgDump) {
-            Add-OrVipWarning 'pg_dump.exe was not found, so no automatic backup was taken before the database update (external database mode).'
-            return $null
-        }
-        $dumpArgs = @('-h', $Db.Host.Trim('[', ']'), '-p', [string]$Db.Port, '-U', $Db.User, '-d', $Db.Database, '-Fc', '-f', $file)
-        $dump = Invoke-OrVipCommand -FilePath $pgDump -Arguments $dumpArgs -LogName 'backup' -TimeoutSec 1800 -Environment @{ PGPASSWORD = $Db.Password }
-        if ($dump.ExitCode -ne 0) { Throw-OrVip 'error.backupFailed' 'Migrations' @{} (Get-OrVipLastLines $dump.Output 6) }
+        $pgRestore = Find-OrVipTool 'pg_restore.exe'
+        if (-not $pgDump -or -not $pgRestore) { Throw-OrVip 'error.backupToolMissing' 'Migrations' }
+        $backupEnv.ORVIP_BACKUP_PG_DUMP = $pgDump
+        $backupEnv.ORVIP_BACKUP_PG_RESTORE = $pgRestore
+        $backupEnv.ORVIP_BACKUP_DB_URL = $Db.Url
     }
-    Write-OrVipLog 'INFO' ('backup written: ' + $file)
-    # Keep the ten most recent backups.
-    Get-ChildItem -LiteralPath $script:BackupDir -Filter 'before-migrate-*.dump' | Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue
-    return $file
+    Initialize-OrVipBackupDir
+    $tsx = Join-Path $script:Root 'node_modules\tsx\dist\cli.mjs'
+    $r = Invoke-OrVipCommand -FilePath $Node.Node -Arguments @($tsx, 'scripts/backup.ts', 'run') -LogName 'backup' -TimeoutSec 7200 -Environment $backupEnv
+    $ok = [regex]::Match($r.Output, 'BACKUP=ok id=(\S+)')
+    if ($r.ExitCode -eq 0 -and $ok.Success) {
+        foreach ($w in [regex]::Matches($r.Output, '(?m)^WARNING=(.+)$')) { Add-OrVipWarning ('Backup: ' + $w.Groups[1].Value.Trim()) }
+        Write-OrVipLog 'INFO' ('backup generation complete: ' + $ok.Groups[1].Value)
+        return $ok.Groups[1].Value
+    }
+    if ($r.Output -match 'BACKUP=busy') { Throw-OrVip 'error.backupBusy' 'Migrations' }
+    Throw-OrVip 'error.backupFailed' 'Migrations' @{} (Get-OrVipLastLines $r.Output 6)
+}
+
+<# The safety backup before database updates (kept name). Returns the generation id. #>
+function Backup-OrVipDatabase {
+    param([string]$Mode, [string]$DockerCli, [string]$Project, [hashtable]$Db, [hashtable]$Node, [string]$MigrationUrl = '', [hashtable]$EnvValues = @{})
+    return Invoke-OrVipBackup -Node $Node -Mode $Mode -DockerCli $DockerCli -Project $Project -Db $Db -Reason 'before-migrate' -MigrationUrl $MigrationUrl -EnvValues $EnvValues
+}
+
+<#
+  The newest complete backup generation and the last result, read from disk without changing
+  anything: @{ LatestId; LatestAt (DateTime or $null); LatestSequence; LastStatus; LastError; Unreadable }.
+  "Newest" is the highest sequence number in the manifests (review finding H-1), then the latest
+  completion time: never the folder name, which comes from a clock that can go back.
+#>
+function Get-OrVipBackupHealth {
+    $h = @{ LatestId = $null; LatestAt = $null; LatestSequence = 0; LastStatus = 'none'; LastError = ''; Unreadable = 0 }
+    $gens = Join-Path $script:BackupDir 'generations'
+    if (Test-Path -LiteralPath $gens) {
+        $dirs = @(Get-ChildItem -LiteralPath $gens -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{8}-\d{6}-(manual|scheduled|before-migrate)(-\d{1,3})?$' })
+        foreach ($d in $dirs) {
+            try {
+                $m = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'manifest.json')) | ConvertFrom-Json
+                if ($m.status -eq 'complete' -and $m.id -eq $d.Name) {
+                    $at = [DateTime]::Parse([string]$m.completedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+                    [long]$seq = 0
+                    if ($m.PSObject.Properties['sequence']) { [void][long]::TryParse([string]$m.sequence, [ref]$seq) }
+                    if (-not $h.LatestId -or $seq -gt $h.LatestSequence -or ($seq -eq $h.LatestSequence -and $at -gt $h.LatestAt)) {
+                        $h.LatestId = $d.Name; $h.LatestAt = $at; $h.LatestSequence = $seq
+                    }
+                    continue
+                }
+            } catch { }
+            $h.Unreadable++
+        }
+    }
+    $last = Join-Path $script:BackupDir 'last-result.json'
+    if (Test-Path -LiteralPath $last) {
+        try {
+            $r = [System.IO.File]::ReadAllText($last) | ConvertFrom-Json
+            $h.LastStatus = [string]$r.status
+            if ($r.PSObject.Properties['error']) { $h.LastError = Protect-OrVipSecret ([string]$r.error) }
+        } catch { $h.LastStatus = 'unreadable' }
+    }
+    return $h
+}
+
+<# Adds a warning when the last backup failed or the newest good one is older than $MaxAgeHours. #>
+function Test-OrVipBackupFreshness {
+    param([int]$MaxAgeHours = 48, [DateTime]$Now = (Get-Date))
+    $h = Get-OrVipBackupHealth
+    if ($h.LastStatus -eq 'failed') { Add-OrVipWarning ('The last backup failed: ' + $h.LastError + ' Run "Backup OR VIP" or check scripts\windows\backup-or-vip.ps1 -Status.') }
+    if (-not $h.LatestAt) { Add-OrVipWarning 'No backup of the database and uploaded files exists yet.'; return $h }
+    if (($h.LatestAt.ToUniversalTime() - $Now.ToUniversalTime()).TotalHours -gt 1) {
+        Add-OrVipWarning ('The computer clock is behind the newest backup ({0}). Check the date and time of this computer.' -f $h.LatestId)
+    }
+    if (($Now.ToUniversalTime() - $h.LatestAt.ToUniversalTime()).TotalHours -gt $MaxAgeHours) {
+        Add-OrVipWarning ('The newest backup is more than {0} hours old ({1}).' -f $MaxAgeHours, $h.LatestId)
+    }
+    return $h
+}
+
+<# One scheduled task per installation folder, named after it, so re-running setup never adds a second one. #>
+function Get-OrVipBackupTaskName {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($script:Root.ToLowerInvariant()))).Replace('-', '').Substring(0, 12)
+    return ('OR VIP daily backup ' + $hash)
+}
+
+<#
+  Registers (or replaces in place) the daily backup task for the current Windows user and checks
+  that Windows really has it, with this folder's backup script. Throws error.backupSchedule.
+#>
+function Register-OrVipBackupTask {
+    param([string]$At = '02:30')
+    $name = Get-OrVipBackupTaskName
+    $scriptPath = Join-Path $PSScriptRoot 'backup-or-vip.ps1'
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Scheduled' -f $scriptPath
+    try {
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $script:Root
+        $trigger = New-ScheduledTaskTrigger -Daily -At $At
+        $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 3) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description ('Daily backup of OR VIP in ' + $script:Root) -Force | Out-Null
+    } catch {
+        Throw-OrVip 'error.backupSchedule' 'Environment' @{} ([string]$_.Exception.Message)
+    }
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if (-not $task -or @($task).Count -ne 1 -or -not (@($task.Actions) | Where-Object { $_.Arguments -eq $arguments })) {
+        Throw-OrVip 'error.backupSchedule' 'Environment' @{} 'the task could not be found after it was registered'
+    }
+    Write-OrVipLog 'INFO' ('backup task registered: ' + $name + ' daily at ' + $At)
+    return $name
+}
+
+<# @{ Name; Registered; State; LastRunTime; LastResult; NextRunTime } of this folder's backup task. #>
+function Get-OrVipBackupTask {
+    $name = Get-OrVipBackupTaskName
+    $r = @{ Name = $name; Registered = $false; State = ''; LastRunTime = $null; LastResult = $null; NextRunTime = $null }
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if (-not $task) { return $r }
+    $r.Registered = $true
+    $r.State = [string]$task.State
+    $info = Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue
+    if ($info) { $r.LastRunTime = $info.LastRunTime; $r.LastResult = $info.LastTaskResult; $r.NextRunTime = $info.NextRunTime }
+    return $r
 }
 
 <#
@@ -1071,7 +1247,17 @@ function Update-OrVipDatabase {
         'Unknown' { Throw-OrVip 'error.migrationFailed' 'Migrations' @{} (Get-OrVipLastLines $statusRun.Output 10) }
         default {
             & $Status 'status.backup'
-            Backup-OrVipDatabase $Mode $DockerCli $Project $Db $Node | Out-Null
+            $migrationUrl = if ($access) { $access.MigrationUrl } else { $Db.Url }
+            $envValues = @{}
+            try { $envValues = Read-OrVipEnvFile } catch { $envValues = @{} }
+            try {
+                Backup-OrVipDatabase $Mode $DockerCli $Project $Db $Node $migrationUrl $envValues | Out-Null
+            } catch {
+                # Only a deliberate, exact opt-in lets an update run without a verified backup.
+                if ($env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -ne $script:BackupBypassPhrase) { throw }
+                Add-OrVipWarning ('The database is being updated WITHOUT a backup (ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP is set). The backup failed: ' + (Resolve-OrVipFailure $_).Text.en)
+                Write-OrVipLog 'WARN' 'database update without a backup: explicitly allowed by ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP'
+            }
             & $Status 'status.migrating'
             $deploy = Invoke-OrVipPrisma $Node @('migrate', 'deploy') 'migrations' 900 $prismaEnv
             if ($deploy.ExitCode -ne 0) { Throw-OrVip 'error.migrationFailed' 'Migrations' @{} (Get-OrVipLastLines $deploy.Output 10) }
@@ -1408,6 +1594,7 @@ function Start-OrVipSystem {
         # Only here, under the launcher lock: remove temporary files of an interrupted write.
         [void](Clear-OrVipInterruptedWrites)
         $req = Test-OrVipRequirements
+        try { [void](Test-OrVipBackupFreshness) } catch { Write-OrVipLog 'WARN' ('backup status could not be read: ' + $_.Exception.Message) }
         $config = $req.Config
         $url = Get-OrVipUrl $config
 
