@@ -575,10 +575,13 @@ function Get-OrVipDatabaseSecrets {
     return @{ AdminPassword = $password; Created = $true }
 }
 
-<# A connection string to the bundled database for another role (both parts URL-encoded). #>
+<#
+  A connection string to the bundled database for another role (both parts URL-encoded).
+  $RoleName is the PostgreSQL login role, $Secret its password.
+#>
 function New-OrVipDatabaseUrl {
-    param([string]$User, [string]$Password, [hashtable]$Db)
-    return 'postgresql://{0}:{1}@{2}:{3}/{4}?schema=public' -f [uri]::EscapeDataString($User), [uri]::EscapeDataString($Password), $Db.Host, $Db.Port, [uri]::EscapeDataString($Db.Database)
+    param([string]$RoleName, [string]$Secret, [hashtable]$Db)
+    return 'postgresql://{0}:{1}@{2}:{3}/{4}?schema=public' -f [uri]::EscapeDataString($RoleName), [uri]::EscapeDataString($Secret), $Db.Host, $Db.Port, [uri]::EscapeDataString($Db.Database)
 }
 
 <#
