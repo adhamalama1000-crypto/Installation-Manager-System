@@ -1258,8 +1258,9 @@ function Update-OrVipDatabase {
             try {
                 Backup-OrVipDatabase $Mode $DockerCli $Project $Db $Node $migrationUrl $envValues | Out-Null
             } catch {
-                # Only a deliberate, exact opt-in lets an update run without a verified backup.
-                if ($env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -ne $script:BackupBypassPhrase) { throw }
+                # Only a deliberate, exact opt-in lets an update run without a verified backup:
+                # -cne, because -ne ignores case and would also accept a lower-case phrase.
+                if ([string]$env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -cne $script:BackupBypassPhrase) { throw }
                 Add-OrVipWarning ('The database is being updated WITHOUT a backup (ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP is set). The backup failed: ' + (Resolve-OrVipFailure $_).Text.en)
                 Write-OrVipLog 'WARN' 'database update without a backup: explicitly allowed by ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP'
             }

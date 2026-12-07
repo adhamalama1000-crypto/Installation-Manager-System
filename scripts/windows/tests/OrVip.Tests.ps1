@@ -511,6 +511,46 @@ Describe 'Backups (P0)' {
         Should -Invoke -ModuleName OrVip Invoke-OrVipPrisma -Times 1 -ParameterFilter { $Arguments[1] -eq 'deploy' }
         (Get-OrVipWarnings) -join ' ' | Should -Match 'WITHOUT a backup'
     }
+    It 'no backup failure lets the update run: <Name>' -ForEach @(
+        @{ Name = 'the backup command throws'; Kind = 'command'; Run = { throw 'node.exe crashed' }; Key = 'error.unexpected' }
+        @{ Name = 'the backup reports failure'; Kind = 'command'; Run = { @{ ExitCode = 1; Output = "BACKUP=failed`r`nThe backup failed." } }; Key = 'error.backupFailed' }
+        @{ Name = 'pg_dump exits non-zero'; Kind = 'command'; Run = { @{ ExitCode = 1; Output = "BACKUP=failed`r`npg_dump failed (exit code 1): connection refused" } }; Key = 'error.backupFailed' }
+        @{ Name = 'the dump fails verification'; Kind = 'command'; Run = { @{ ExitCode = 1; Output = "BACKUP=failed`r`npg_restore could not read the whole dump" } }; Key = 'error.backupFailed' }
+        @{ Name = 'exit code 0 without a result'; Kind = 'command'; Run = { @{ ExitCode = 0; Output = '' } }; Key = 'error.backupFailed' }
+        @{ Name = 'the backup timed out'; Kind = 'command'; Run = { @{ ExitCode = -1; Output = 'BACKUP=ok id=20261130-023000-before-migrate'; TimedOut = $true } }; Key = 'error.backupFailed' }
+        @{ Name = 'another backup is running'; Kind = 'command'; Run = { @{ ExitCode = 3; Output = 'BACKUP=busy' } }; Key = 'error.backupBusy' }
+        @{ Name = 'the backup folder cannot be written'; Kind = 'folder'; Key = 'error.backupPermissions' }
+        @{ Name = 'pg_dump.exe is missing'; Kind = 'tools'; Key = 'error.backupToolMissing' }
+    ) {
+        # The real Update-OrVipDatabase -> Backup-OrVipDatabase -> Invoke-OrVipBackup path; only the
+        # outside world (Prisma, the backup process, tools, permissions) is replaced.
+        InModuleScope OrVip { $script:Warnings.Clear() }
+        $script:kind = $Kind
+        Mock -ModuleName OrVip Invoke-OrVipPrisma { if ($Arguments[1] -eq 'status') { @{ ExitCode = 1; Output = 'Following migration have not yet been applied: 20261127090000_x' } } else { @{ ExitCode = 0; Output = 'applied' } } }
+        Mock -ModuleName OrVip Read-OrVipEnvFile { @{} }
+        Mock -ModuleName OrVip Find-OrVipTool { if ($script:kind -eq 'tools') { $null } else { 'C:\pg\bin\' + $Name } }
+        if ($Kind -eq 'folder') {
+            Mock -ModuleName OrVip Set-OrVipPrivateAccess { throw (New-Object System.UnauthorizedAccessException 'Access to the path is denied.') }
+            Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
+        } elseif ($Kind -eq 'tools') {
+            Mock -ModuleName OrVip Invoke-OrVipCommand { throw 'must not run' }
+        } else {
+            Mock -ModuleName OrVip Invoke-OrVipCommand $Run
+        }
+        $db = @{ Url = 'postgresql://u:p@db.example.com/db'; Host = 'db.example.com'; Port = 5432 }
+        # None of these values is the exact opt-in, including stale or slightly different ones.
+        foreach ($phrase in @($null, '', 'yes', 'true', '1', 'i-accept-updating-without-a-backup', 'I-Accept-Updating-Without-A-Backup', ' I-ACCEPT-UPDATING-WITHOUT-A-BACKUP', 'I-ACCEPT-UPDATING-WITHOUT-A-BACKUP ', 'I-ACCEPT-UPDATING-WITHOUT-A-BACKUP-2')) {
+            if ($null -eq $phrase) { Remove-Item Env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP -ErrorAction SilentlyContinue } else { $env:ORVIP_ALLOW_UPDATE_WITHOUT_BACKUP = $phrase }
+            $f = $null
+            $result = $null
+            try { $result = Update-OrVipDatabase $script:node 'external' '' '' $db } catch { $f = Resolve-OrVipFailure $_ }
+            $result | Should -BeNullOrEmpty -Because "the update must not report success (opt-in value: '$phrase')"
+            $f | Should -Not -BeNullOrEmpty -Because "a failed backup must stop the update (opt-in value: '$phrase')"
+            $f.Key | Should -Be $Key -Because "the error must say why (opt-in value: '$phrase')"
+        }
+        Should -Invoke -ModuleName OrVip Invoke-OrVipPrisma -Times 0 -ParameterFilter { $Arguments[1] -eq 'deploy' }
+        (Get-OrVipWarnings) -join ' ' | Should -Not -Match 'WITHOUT a backup'
+    }
     It 'schedules one task per folder, replaces it in place when run again, and checks that Windows has it' {
         $name = InModuleScope OrVip { Get-OrVipBackupTaskName }
         $name | Should -Match '^OR VIP daily backup [0-9A-F]{12}$'
