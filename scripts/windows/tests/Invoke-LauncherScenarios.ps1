@@ -135,10 +135,11 @@ $first = Get-Generations '-before-migrate$'
 Check 'First launch backup' ($first.Count -eq 1) "one backup made before the database update (found $($first.Count))"
 if ($first.Count -eq 1) {
     $m = Get-Content -LiteralPath (Join-Path $first[0].FullName 'manifest.json') -Raw | ConvertFrom-Json
-    Check 'First launch backup' ($m.status -eq 'complete' -and [int]$m.sequence -eq 1 -and [int]$m.database.tocEntries -gt 0) "manifest complete, sequence $($m.sequence), $($m.database.tocEntries) dump entries"
+    # Taken before the first migration, so the database is still empty: 0 dump entries is correct here.
+    Check 'First launch backup' ($m.status -eq 'complete' -and [int]$m.sequence -eq 1 -and [long]$m.database.bytes -gt 0) "manifest complete, sequence $($m.sequence), $($m.database.bytes) bytes"
     Check 'First launch backup' ((Get-Item -LiteralPath (Join-Path $first[0].FullName 'database.dump')).Length -eq [long]$m.database.bytes) 'database.dump present with the recorded size'
 }
-$task = Get-OurBackupTask
+$task = @(Get-OurBackupTask)
 Check 'Daily backup task' ($task.Count -eq 1) "setup registered one task for this folder in Windows Task Scheduler (found $($task.Count))"
 $rows = Get-RowCounts
 Write-Host "row counts (users, customers, statuses): $rows"
@@ -273,13 +274,18 @@ Check 'Manual backup' ($r.Code -eq 0 -and $r.Output -match 'Backup complete: ') 
 $manual = Get-Generations '-manual(-\d+)?$'
 Check 'Manual backup' ($manual.Count -eq 1) "one new generation (found $($manual.Count))"
 Check 'Manual backup' ((Get-Generations '-before-migrate$').Count -eq 1) 'the earlier backup is untouched'
+if ($manual.Count -eq 1) {
+    $mm = Get-Content -LiteralPath (Join-Path $manual[0].FullName 'manifest.json') -Raw | ConvertFrom-Json
+    # After the migrations the dump must contain the application's tables.
+    Check 'Manual backup' ($mm.status -eq 'complete' -and [int]$mm.sequence -eq 2 -and [int]$mm.database.tocEntries -gt 100) "manifest complete, sequence $($mm.sequence), $($mm.database.tocEntries) dump entries"
+}
 $r = Invoke-Launcher 'backup-or-vip.ps1' @('-Status')
 if ($manual.Count -eq 1) { Check 'Backup status' ($r.Code -eq 0 -and $r.Output -match ('Newest backup: ' + [regex]::Escape($manual[0].Name))) 'reports the manual backup as the newest' }
 Check 'Backup status' ($r.Output -match 'Scheduled task: OR VIP daily backup [0-9A-F]{12} \(') 'reports the registered daily task'
 Check 'Backup status' ($r.Output -match 'Last backup result: ok') 'last result ok'
 # Windows runs the task itself. Its "Interactive" logon may not be available on a hosted runner, so
 # this is recorded (INFO) rather than failing the run; the report says which way it went.
-$task = Get-OurBackupTask
+$task = @(Get-OurBackupTask)
 if ($task.Count -eq 1) {
     try {
         Start-ScheduledTask -TaskName $task[0].TaskName -TaskPath $task[0].TaskPath
