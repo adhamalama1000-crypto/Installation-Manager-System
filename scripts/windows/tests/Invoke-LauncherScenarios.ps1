@@ -139,6 +139,8 @@ if ($first.Count -eq 1) {
     Check 'First launch backup' ($m.status -eq 'complete' -and [int]$m.sequence -eq 1 -and [long]$m.database.bytes -gt 0) "manifest complete, sequence $($m.sequence), $($m.database.bytes) bytes"
     Check 'First launch backup' ((Get-Item -LiteralPath (Join-Path $first[0].FullName 'database.dump')).Length -eq [long]$m.database.bytes) 'database.dump present with the recorded size'
 }
+$savedMode = try { ([System.IO.File]::ReadAllText((Join-Path $root '.orvip\config.json')) | ConvertFrom-Json).databaseMode } catch { '' }
+Check 'First launch' ($savedMode -eq 'external') "setup saved the database mode for later runs, e.g. the daily task (got '$savedMode')"
 $task = @(Get-OurBackupTask)
 Check 'Daily backup task' ($task.Count -eq 1) "setup registered one task for this folder in Windows Task Scheduler (found $($task.Count))"
 $rows = Get-RowCounts
@@ -232,7 +234,14 @@ Check 'Wrong database password' ($r.Output -notmatch 'Wrong-Pass-123') 'password
 Copy-Item "$envFile.good" $envFile -Force; Remove-Item "$envFile.good"
 
 # 13. Database unavailable -----------------------------------------------------------------------
-'{ "databaseTimeoutSec": 15 }' | Set-Content (Join-Path $root '.orvip\config.json')
+# A shorter database timeout for this scenario only; setup's saved settings (the database mode
+# above all) are kept and restored afterwards, because the daily task started by Task Scheduler
+# (scenario 18) does not inherit this script's ORVIP_DATABASE_MODE and reads config.json.
+$configFile = Join-Path $root '.orvip\config.json'
+$savedConfig = if (Test-Path -LiteralPath $configFile) { [System.IO.File]::ReadAllText($configFile) } else { $null }
+$c = if ($savedConfig) { $savedConfig | ConvertFrom-Json } else { New-Object psobject }
+$c | Add-Member -NotePropertyName databaseTimeoutSec -NotePropertyValue 15 -Force
+[System.IO.File]::WriteAllText($configFile, ($c | ConvertTo-Json -Depth 4))
 Stop-Service -Name $env:ORVIP_TEST_PG_SERVICE -Force
 $started = Get-Date
 $r = Invoke-Launcher 'start-or-vip.ps1' @('-NoGui', '-NoBrowser')
@@ -241,7 +250,7 @@ Check 'Database unavailable' ($r.Code -eq 30) "exit 30 (got $($r.Code))"
 Check 'Database unavailable' ($r.Output -match 'did not answer within 15 seconds') 'readable message'
 Check 'Database unavailable' ($seconds -lt 90) "gave up after $seconds s (no endless waiting)"
 Start-Service -Name $env:ORVIP_TEST_PG_SERVICE
-Remove-Item (Join-Path $root '.orvip\config.json')
+if ($savedConfig) { [System.IO.File]::WriteAllText($configFile, $savedConfig) } else { Remove-Item -LiteralPath $configFile }
 Check 'Database back' ((Get-RowCounts) -eq $rows) 'rows unchanged after the outage'
 
 # 14. Application startup failure ------------------------------------------------------------------
